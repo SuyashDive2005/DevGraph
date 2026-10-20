@@ -2,8 +2,11 @@ import { useState } from "react";
 import Overview from "./overview";
 import RepositoriesPage from "./repo";
 import DependencyGraphPage from "./dep-graph";
+import Commits from "./commits";
+import Contributors from "./contributors";
+import AskAI from "./ask-ai";
 import {
-  Orbit, Boxes, Network, Activity, UsersRound, Settings, LifeBuoy,
+  Orbit, Boxes, Network, Activity, UsersRound, Settings, Sparkles,LifeBuoy,
   Menu, Search, Bell, PanelLeftClose, PanelLeftOpen, ChevronDown, LogOut, User, X,
 } from "lucide-react";
 
@@ -13,6 +16,8 @@ const NAV = [
   { label: "Dependency Graph", icon: Network },
   { label: "Commits", icon: Activity },
   { label: "Contributors", icon: UsersRound },
+  { label: "Ask AI", icon: Sparkles },
+
 ];
 const NAV_BOTTOM = [
   { label: "Settings", icon: Settings },
@@ -239,11 +244,14 @@ export default function AppLayout({ children }) {
       />
       <div className="relative z-10 flex min-w-0 flex-1 flex-col">
         <Navbar title={active} onMenu={() => setMobileOpen(true)} />
-        <main className="flex-1 overflow-y-auto p-3 sm:p-4 lg:pr-3">
+        <main className={`flex-1 p-3 sm:p-4 lg:pr-3 ${active === "Ask AI" ? "overflow-hidden" : "overflow-y-auto"}`}>
           {children ?? (
             active === "Overview" ? <Overview /> :
             active === "Repositories" ? <RepositoriesPage /> :
             active === "Dependency Graph" ? <DependencyGraphPage /> :
+            active === "Commits" ? <Commits/> :
+            active === "Contributors" ? <Contributors/> :
+            active === "Ask AI" ? <AskAI /> :
             <div className={`grid place-items-center rounded-[28px] p-16 text-center ${CARD}`}>
               <Network size={28} className="mb-3 text-indigo-400" strokeWidth={1.5} />
               <p className="text-sm text-slate-500">{active} is still being wired up</p>
