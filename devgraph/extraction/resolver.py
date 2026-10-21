@@ -1,22 +1,18 @@
 """
-Import and module resolution for DevGraph.
+Map Python import statements to files inside the repo.
 
-Why this module exists:
-Maps dotted Python module imports and relative imports to actual file paths inside
-the repository. Handles standard 'src/' packaging layouts and '__init__.py' modules
-while filtering out external third-party dependencies and Python standard library imports.
+External packages (stdlib / pip) are ignored. We also handle the common
+src/ layout and relative imports (from . / from ..).
 """
 
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Set
 
 
 class ImportResolver:
-    """
-    Resolves dotted Python module names and relative imports to file paths inside a repository.
-    """
+    """Looks up dotted module names against the files we found on disk."""
 
     def __init__(self, repo_dir: Path) -> None:
         self.repo_dir = Path(repo_dir).resolve()
@@ -29,8 +25,8 @@ class ImportResolver:
         self._build_module_map()
 
     def _discover_files_and_roots(self) -> None:
-        """Discovers all valid Python files and potential source roots."""
-        excluded_dirs = {
+        """Walk the tree and collect .py paths (skip venv, build, huge files)."""
+        skip_dirs = {
             ".git",
             ".venv",
             "venv",
@@ -44,19 +40,17 @@ class ImportResolver:
             ".eggs",
         }
 
-        # Candidate roots: repo root and src/ directory if present
+        # try both repo root and src/ if it exists
         self.source_roots.append(self.repo_dir)
         src_dir = self.repo_dir / "src"
         if src_dir.is_dir():
             self.source_roots.append(src_dir)
 
-        # Walk repo and index .py files
         for path in self.repo_dir.rglob("*.py"):
-            parts = path.parts
-            if any(exc in parts for exc in excluded_dirs):
+            if any(exc in path.parts for exc in skip_dirs):
                 continue
-            # Skip files larger than 1 MB
             try:
+                # skip generated / vendored monsters
                 if path.stat().st_size > 1024 * 1024:
                     continue
             except OSError:
@@ -66,7 +60,7 @@ class ImportResolver:
             self.valid_repo_files.add(rel_path)
 
     def _build_module_map(self) -> None:
-        """Builds dotted module name to repo-relative file path mapping."""
+        """Build dotted-name → relative-path map for every .py we kept."""
         for root in self.source_roots:
             for rel_file in self.valid_repo_files:
                 abs_file = self.repo_dir / rel_file
@@ -95,9 +89,8 @@ class ImportResolver:
         level: int = 0,
     ) -> bool:
         """
-        Determines whether an import statement is targeting an internal repo module.
-        Relative imports are always internal candidates.
-        Absolute imports whose top-level package matches a repo package are internal candidates.
+        Relative imports always count as internal.
+        Absolute ones only if the top-level package name is one of ours.
         """
         if level > 0:
             return True
@@ -114,16 +107,9 @@ class ImportResolver:
         imported_symbol: Optional[str] = None,
     ) -> Optional[str]:
         """
-        Resolves an import statement to a relative file path inside the repository.
+        Resolve one import to a repo-relative file path, or None if we can't.
 
-        Args:
-            source_file: Repo-relative path of the importing file (e.g., 'src/click/core.py').
-            module_name: Dotted module name string (e.g., 'types', 'click.utils'), or None.
-            level: Number of leading dots for relative imports (0 = absolute, 1 = '.', 2 = '..').
-            imported_symbol: Optional specific symbol or submodule imported.
-
-        Returns:
-            Repo-relative path of the target file, or None if external/unresolved.
+        level=0 means absolute; level=1 is '.', level=2 is '..', etc.
         """
         if level > 0:
             return self._resolve_relative(source_file, module_name, level, imported_symbol)
@@ -136,29 +122,26 @@ class ImportResolver:
         level: int,
         imported_symbol: Optional[str],
     ) -> Optional[str]:
-        """Handles relative import resolution based on importing file location."""
+        """Walk up from the importing file based on the number of dots."""
         source_path = Path(source_file)
         curr_dir = source_path.parent
 
-        # Level 1 is current dir; level 2 is parent dir, etc.
+        # level 1 = stay in current dir; each extra dot goes up one
         target_dir = curr_dir
         for _ in range(level - 1):
             target_dir = target_dir.parent
 
-        # 1. If module_name is provided, navigate into it
         if module_name:
             mod_parts = module_name.split(".")
             candidate_base = target_dir.joinpath(*mod_parts)
 
-            # Check candidate.py
             py_path = candidate_base.with_suffix(".py").as_posix()
             if py_path in self.valid_repo_files:
                 return py_path
 
-            # Check candidate/__init__.py
             init_path = (candidate_base / "__init__.py").as_posix()
             if init_path in self.valid_repo_files:
-                # If imported_symbol is itself a submodule inside this package:
+                # maybe they imported a submodule from the package
                 if imported_symbol:
                     sub_py = (candidate_base / f"{imported_symbol}.py").as_posix()
                     if sub_py in self.valid_repo_files:
@@ -168,7 +151,7 @@ class ImportResolver:
                         return sub_init
                 return init_path
 
-        # 2. If module_name is empty/None (e.g., 'from . import foo'):
+        # from . import foo
         if imported_symbol:
             sym_py = (target_dir / f"{imported_symbol}.py").as_posix()
             if sym_py in self.valid_repo_files:
@@ -178,7 +161,6 @@ class ImportResolver:
             if sym_init in self.valid_repo_files:
                 return sym_init
 
-        # Check target_dir/__init__.py
         dir_init = (target_dir / "__init__.py").as_posix()
         if dir_init in self.valid_repo_files:
             return dir_init
@@ -190,17 +172,16 @@ class ImportResolver:
         module_name: Optional[str],
         imported_symbol: Optional[str],
     ) -> Optional[str]:
-        """Handles absolute dotted import resolution."""
+        """Look up module[.symbol] in the map we built at init."""
         if not module_name:
             return None
 
-        # 1. If imported_symbol is provided, test if module.symbol is a submodule file
+        # from pkg import submodule  → try pkg.submodule as a file first
         if imported_symbol:
             full_dotted = f"{module_name}.{imported_symbol}"
             if full_dotted in self.module_to_file:
                 return self.module_to_file[full_dotted]
 
-        # 2. Direct lookup for module_name
         if module_name in self.module_to_file:
             return self.module_to_file[module_name]
 

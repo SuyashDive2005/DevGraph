@@ -1,16 +1,14 @@
 """
-Neo4j knowledge graph storage for DevGraph.
+Talk to Neo4j: schema, batch writes, and a few inspection queries.
 
-Why this module exists:
-Manages connections to Neo4j Community Edition, enforces graph schema constraints
-(unique artifact ID, repo index, path index), and executes high-throughput batched
-UNWIND MERGE operations for nodes and edges while preserving provenance metadata.
+Nodes get dual labels (:Artifact:File etc.) so we can query by type
+or by the common Artifact label. Edges keep confidence + provenance.
 """
 
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Set
 from neo4j import GraphDatabase, Driver
 
 from devgraph.config import NEO4J_PASSWORD, NEO4J_URI, NEO4J_USER
@@ -18,6 +16,7 @@ from devgraph.models import Artifact, Edge
 
 logger = logging.getLogger(__name__)
 
+# keep these in sync with the schema in the guide
 ALLOWED_NODE_TYPES: Set[str] = {
     "Repository",
     "File",
@@ -39,6 +38,7 @@ ALLOWED_EDGE_TYPES: Set[str] = {
     "DEPENDS_ON",
     "MODIFIES",
     "FIXES",
+    "DISCUSSES",
     "CO_CHANGED_WITH",
     "VERIFIES",
     "DOCUMENTS",
@@ -47,9 +47,7 @@ ALLOWED_EDGE_TYPES: Set[str] = {
 
 
 class Neo4jStore:
-    """
-    Batch writer and query manager for DevGraph knowledge graph in Neo4j.
-    """
+    """Thin wrapper around the neo4j driver for our graph ops."""
 
     def __init__(
         self,
@@ -63,11 +61,9 @@ class Neo4jStore:
         self.driver: Driver = GraphDatabase.driver(uri, auth=(user, password))
 
     def verify_connectivity(self) -> None:
-        """Verifies connection to the Neo4j instance."""
         self.driver.verify_connectivity()
 
     def close(self) -> None:
-        """Closes the Neo4j driver connection pool."""
         self.driver.close()
 
     def __enter__(self) -> Neo4jStore:
@@ -77,9 +73,7 @@ class Neo4jStore:
         self.close()
 
     def ensure_schema(self) -> None:
-        """
-        Creates mandatory constraints and indexes in Neo4j according to Section 7.3.
-        """
+        """Unique id on Artifact + indexes on repo/path."""
         statements = [
             "CREATE CONSTRAINT artifact_id IF NOT EXISTS FOR (n:Artifact) REQUIRE n.id IS UNIQUE",
             "CREATE INDEX artifact_repo IF NOT EXISTS FOR (n:Artifact) ON (n.repo)",
@@ -91,12 +85,7 @@ class Neo4jStore:
         logger.info("Ensured Neo4j schema constraints and indexes.")
 
     def clear_repo(self, repo_name: str) -> int:
-        """
-        Deletes all artifacts and incident edges associated with a specific repository.
-
-        Returns:
-            Count of deleted nodes.
-        """
+        """Delete everything for one repo so re-runs are idempotent."""
         cypher = """
         MATCH (n:Artifact {repo: $repo})
         DETACH DELETE n
@@ -110,17 +99,10 @@ class Neo4jStore:
         return deleted
 
     def save_artifacts(self, artifacts: List[Artifact], batch_size: int = 1000) -> int:
-        """
-        Batches and merges Artifact nodes into Neo4j.
-        Nodes are grouped by type label to apply dual labels (:Artifact:<Type>).
-
-        Returns:
-            Total count of saved artifacts.
-        """
+        """MERGE nodes in batches, grouped by type label."""
         if not artifacts:
             return 0
 
-        # Group artifacts by type
         by_type: Dict[str, List[Dict[str, Any]]] = {}
         for a in artifacts:
             node_type = a.type if a.type in ALLOWED_NODE_TYPES else "Artifact"
@@ -132,7 +114,6 @@ class Neo4jStore:
                 "path": a.path,
                 "created_at": a.created_at,
             }
-            # Flatten extra properties
             for k, v in a.properties.items():
                 if v is not None:
                     props[k] = v
@@ -143,6 +124,7 @@ class Neo4jStore:
         saved_total = 0
         with self.driver.session() as session:
             for node_type, rows in by_type.items():
+                # type label is interpolated — only from our allowlist
                 cypher = f"""
                 UNWIND $rows AS r
                 MERGE (n:Artifact:{node_type} {{id: r.id}})
@@ -157,17 +139,10 @@ class Neo4jStore:
         return saved_total
 
     def save_edges(self, edges: List[Edge], batch_size: int = 1000) -> int:
-        """
-        Batches and merges Edge relationships with provenance properties into Neo4j.
-        Edges are grouped by relationship type.
-
-        Returns:
-            Total count of saved edges.
-        """
+        """MERGE relationships in batches, one rel-type at a time."""
         if not edges:
             return 0
 
-        # Group edges by type
         by_type: Dict[str, List[Dict[str, Any]]] = {}
         for e in edges:
             if e.type not in ALLOWED_EDGE_TYPES:
@@ -185,11 +160,7 @@ class Neo4jStore:
                 if v is not None:
                     props[k] = v
 
-            row = {
-                "src": e.src,
-                "dst": e.dst,
-                "props": props,
-            }
+            row = {"src": e.src, "dst": e.dst, "props": props}
             by_type.setdefault(e.type, []).append(row)
 
         saved_total = 0
@@ -211,12 +182,14 @@ class Neo4jStore:
         return saved_total
 
     def get_repo_stats(self, repo_name: str) -> Dict[str, Any]:
-        """
-        Queries Neo4j for node counts by type and edge counts by relationship type.
-        """
-        stats: Dict[str, Any] = {"nodes": {}, "edges": {}, "total_nodes": 0, "total_edges": 0}
+        """Node counts by type and edge counts by relationship name."""
+        stats: Dict[str, Any] = {
+            "nodes": {},
+            "edges": {},
+            "total_nodes": 0,
+            "total_edges": 0,
+        }
         with self.driver.session() as session:
-            # Nodes
             node_res = session.run(
                 "MATCH (n:Artifact {repo: $repo}) RETURN n.type AS type, count(n) AS count",
                 repo=repo_name,
@@ -227,7 +200,6 @@ class Neo4jStore:
                 stats["nodes"][t] = c
                 stats["total_nodes"] += c
 
-            # Edges
             edge_res = session.run(
                 """
                 MATCH (a:Artifact {repo: $repo})-[r]->(b:Artifact {repo: $repo})
@@ -244,9 +216,7 @@ class Neo4jStore:
         return stats
 
     def get_sample_imports(self, repo_name: str, limit: int = 50) -> List[Dict[str, str]]:
-        """
-        Queries sample file-to-file IMPORTS edges for inspection and DoD verification.
-        """
+        """A few IMPORTS edges for spot-checking."""
         cypher = """
         MATCH (f:File {repo: $repo})-[:IMPORTS]->(g:File {repo: $repo})
         RETURN f.path AS src, g.path AS dst
@@ -256,4 +226,25 @@ class Neo4jStore:
         with self.driver.session() as session:
             for rec in session.run(cypher, repo=repo_name, limit=limit):
                 results.append({"src": rec["src"], "dst": rec["dst"]})
+        return results
+
+    def get_sample_cochanges(self, repo_name: str, limit: int = 20) -> List[Dict[str, Any]]:
+        """Top CO_CHANGED_WITH edges (for the CLI sample printout)."""
+        cypher = """
+        MATCH (f:File {repo: $repo})-[r:CO_CHANGED_WITH]->(g:File {repo: $repo})
+        RETURN f.path AS src, g.path AS dst, r.count AS count,
+               r.support AS support, r.confidence AS confidence
+        ORDER BY r.confidence DESC, r.count DESC
+        LIMIT $limit
+        """
+        results: List[Dict[str, Any]] = []
+        with self.driver.session() as session:
+            for rec in session.run(cypher, repo=repo_name, limit=limit):
+                results.append({
+                    "src": rec["src"],
+                    "dst": rec["dst"],
+                    "count": rec["count"],
+                    "support": rec["support"],
+                    "confidence": rec["confidence"],
+                })
         return results

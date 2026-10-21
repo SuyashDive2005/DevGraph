@@ -1,10 +1,8 @@
 """
-Data models for DevGraph.
+Pydantic models used across the pipeline.
 
-Why this module exists:
-Defines strictly typed Pydantic models for repository handles, graph nodes (Artifact),
-graph relationships (Edge), scoring candidates, and evidence bundles. This ensures
-type safety and consistent serialization across ingestion, extraction, and reasoning.
+These are the shapes we pass around: a cloned repo handle, graph nodes,
+edges with provenance, and the co-change / scoring results.
 """
 
 from __future__ import annotations
@@ -15,9 +13,8 @@ from pydantic import BaseModel, Field
 
 
 class RepoHandle(BaseModel):
-    """
-    Represents an ingested Git repository checkout pinned to a specific commit SHA.
-    """
+    """Local checkout pinned to one commit SHA (needed for reproducible eval)."""
+
     path: Path
     head_sha: str
     name: str
@@ -25,55 +22,35 @@ class RepoHandle(BaseModel):
 
 
 class Artifact(BaseModel):
-    """
-    Represents a node in the DevGraph knowledge graph.
-    Common properties follow Section 7.1 of the specification.
-    """
-    id: str = Field(description="Unique node identifier: {repo}:{Type}:{path}")
-    repo: str = Field(description="Repository name identifier")
-    type: str = Field(description="Artifact type label e.g., File, Function, Commit")
-    name: str = Field(description="Display or short name")
-    path: str = Field(description="Relative path or qualified identifier")
-    created_at: Optional[int | str] = Field(
-        default=None, description="Creation timestamp or ISO string"
-    )
-    properties: Dict[str, Any] = Field(
-        default_factory=dict, description="Additional type-specific properties"
-    )
+    """One node in the knowledge graph (File, Function, Commit, ...)."""
+
+    id: str  # format: {repo}:{Type}:{path}
+    repo: str
+    type: str
+    name: str
+    path: str
+    created_at: Optional[int | str] = None
+    properties: Dict[str, Any] = Field(default_factory=dict)
 
 
 class Edge(BaseModel):
-    """
-    Represents a typed relationship between two Artifact nodes with provenance.
-    Follows Section 7.2 of the specification.
-    """
-    src: str = Field(description="Source artifact ID")
-    dst: str = Field(description="Target artifact ID")
-    type: str = Field(description="Relationship type e.g., IMPORTS, CO_CHANGED_WITH")
-    confidence: float = Field(
-        default=1.0, ge=0.0, le=1.0, description="Confidence score between 0.0 and 1.0"
-    )
-    method: str = Field(
-        default="ast", description="Extraction method: ast, git, naming_heuristic, llm:*"
-    )
-    source_commit: Optional[str] = Field(
-        default=None, description="Snapshot or originating commit SHA"
-    )
-    timestamp: Optional[int] = Field(
-        default=None, description="Timestamp when relationship was established"
-    )
-    is_deterministic: bool = Field(
-        default=True, description="True if factually extracted; False if inferred"
-    )
-    properties: Dict[str, Any] = Field(
-        default_factory=dict, description="Additional edge properties"
-    )
+    """Typed link between two artifacts, with how/when we found it."""
+
+    src: str
+    dst: str
+    type: str
+    confidence: float = Field(default=1.0, ge=0.0, le=1.0)
+    method: str = "ast"  # ast, git, naming_heuristic, llm:...
+    source_commit: Optional[str] = None
+    timestamp: Optional[int] = None
+    # True = we got it from parsing/git; False = model guessed
+    is_deterministic: bool = True
+    properties: Dict[str, Any] = Field(default_factory=dict)
 
 
 class ScoredCandidate(BaseModel):
-    """
-    Represents a candidate impact file scored by the reasoning engine.
-    """
+    """A file that might be impacted, with its score breakdown."""
+
     path: str
     score: float
     confidence: Optional[float] = None
@@ -81,10 +58,8 @@ class ScoredCandidate(BaseModel):
 
 
 class EvidenceBundle(BaseModel):
-    """
-    Evidence bundle packaging graph paths, co-change history, and linked edges
-    for explainability. Follows Section 8 Week 6 specification.
-    """
+    """Stuff we show in the evidence panel for one seed→candidate pair."""
+
     seed: str
     candidate: str
     score: float
@@ -93,3 +68,37 @@ class EvidenceBundle(BaseModel):
     graph_path: List[str] = Field(default_factory=list)
     history: Dict[str, Any] = Field(default_factory=dict)
     linked_edges: List[Dict[str, Any]] = Field(default_factory=list)
+
+
+class EvidenceCommit(BaseModel):
+    """One past commit that touched both files (shown as evidence)."""
+
+    sha: str
+    date: str
+    msg: str
+
+
+class CoChange(BaseModel):
+    """
+    Result of an as-of co-change query.
+
+    confidence = time-decayed P(candidate changed | seed changed)
+    """
+
+    candidate: str
+    confidence: float = Field(ge=0.0, le=1.0)
+    raw_count: int  # how many shared commits
+    support: int  # how many valid commits touched the seed
+    last_cochange_ts: Optional[int] = None
+    evidence_commits: List[EvidenceCommit] = Field(default_factory=list)
+
+
+class EvolutionStats(BaseModel):
+    """Quick summary after mining git history."""
+
+    num_commits: int = 0
+    num_commit_files: int = 0
+    num_merges_skipped: int = 0
+    num_issue_links: int = 0
+    num_cochange_pairs: int = 0
+    elapsed_seconds: float = 0.0

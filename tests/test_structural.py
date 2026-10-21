@@ -1,12 +1,5 @@
 """
-Tests for Week 2 Structural Extraction, Import Resolution, and Knowledge Graph Creation.
-
-Why this module exists:
-Verifies the Definition of Done (DoD) for Week 2:
-1. Unit tests on 3 tiny fixture Python files with known imports and calls.
-2. Relative and absolute import resolution across src/ and test layouts.
-3. Class/Function extraction, is_test flag, and deterministic provenance metadata.
-4. Neo4j batch persistence of nodes, dual-labeling, and typed relationships.
+Week 2 tests: import resolver, AST extraction on a tiny fixture repo, Neo4j write.
 """
 
 from __future__ import annotations
@@ -23,7 +16,7 @@ from devgraph.models import RepoHandle
 
 
 def create_synthetic_fixture_repo(tmp_path: Path) -> RepoHandle:
-    """Creates a local Git repository with 3 Python files having known imports and calls."""
+    """Tiny pkg with service/client/test so we know the expected edges."""
     repo_dir = tmp_path / "test_repo"
     repo_dir.mkdir()
 
@@ -85,7 +78,7 @@ def create_synthetic_fixture_repo(tmp_path: Path) -> RepoHandle:
 
 
 def test_import_resolver_unit(tmp_path: Path) -> None:
-    """Verifies that ImportResolver correctly maps relative and absolute module paths."""
+    """Relative + absolute imports resolve; stdlib does not."""
     handle = create_synthetic_fixture_repo(tmp_path)
     resolver = ImportResolver(handle.path)
 
@@ -110,13 +103,12 @@ def test_import_resolver_unit(tmp_path: Path) -> None:
 
 
 def test_structural_extractor_3_fixtures(tmp_path: Path) -> None:
-    """Verifies AST parsing, node extraction, and edge creation across 3 fixture files."""
+    """End-to-end structural extract on the fixture: counts, IMPORTS, CALLS, provenance."""
     handle = create_synthetic_fixture_repo(tmp_path)
     extractor = StructuralExtractor(handle)
     artifacts, edges, stats = extractor.extract()
 
-    # 1. Check Artifact counts
-    # Repository (1), Files (4: __init__, service, client, test_client), Classes (2), Functions (4)
+    # 1 repo + 4 files (__init__, service, client, test) + 2 classes + 4 funcs
     file_artifacts = [a for a in artifacts if a.type == "File"]
     class_artifacts = [a for a in artifacts if a.type == "Class"]
     func_artifacts = [a for a in artifacts if a.type == "Function"]
@@ -187,7 +179,7 @@ def test_structural_extractor_3_fixtures(tmp_path: Path) -> None:
 
 
 def test_neo4j_batch_storage(tmp_path: Path) -> None:
-    """Verifies that extracted nodes and edges are persisted to Neo4j with correct schema."""
+    """Extracted graph should round-trip into Neo4j."""
     from neo4j import GraphDatabase
 
     try:

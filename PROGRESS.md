@@ -1,15 +1,21 @@
 # DevGraph Implementation Progress
 
 ## Week 1 — Foundations, Ingestion, Environment
-- **What was built:** Repo layout, `docker-compose.yml` (Neo4j Community 5.26), `devgraph/config.py`, typed Pydantic data models (`devgraph/models.py`), full-history Git cloner with SHA pinning (`devgraph/ingestion/clone.py`), paginated & cached GitHub metadata ingestion (`devgraph/ingestion/github_meta.py`), `scripts/repos.yaml`, `scripts/index_repo.py`, and `tests/test_ingestion.py`.
-- **What broke & fixes:** Docker daemon initially required systemd socket activation (`systemctl start docker.socket`); `data/` directory created by Docker container defaulted to `nobody` ownership, resolved by chowning to local user (`1000:1000`) and enforcing proper folder permissions.
-- **Numbers obtained:** Pilot repo `pallets/click` cloned with full history; HEAD SHA pinned at `2247b35ea1c47c727d7a06e51fa280e12a863ff6`; cached 10 issues and 10 PRs (configurable up to 300); Neo4j read/write verified; all 5 tests in `tests/test_ingestion.py` passed (100%).
-- **Next phase:** Week 2 — Structural extraction (Tree-sitter AST, files, classes, functions, imports, calls) and building the first graph in Neo4j.
-- **Notes & Viva defense:** Head commit SHA is pinned to ensure full evaluation reproducibility and enforce strict temporal isolation (preventing future information leakage).
+- **What was built:** Project layout, docker-compose for Neo4j, config loader, pydantic models, git clone with SHA pin, GitHub issues/PRs cache, repos.yaml, index_repo CLI, ingestion tests.
+- **What broke & fixes:** Had to start docker.socket via systemd first. Docker created `data/` as nobody — fixed with chown to our user (1000:1000).
+- **Numbers obtained:** Cloned pallets/click (full history). HEAD pinned at `2247b35ea1c47c727d7a06e51fa280e12a863ff6`. Cached 10 issues + 10 PRs in the first run (cap is 300). Neo4j R/W worked. 5/5 ingestion tests passed.
+- **Next phase:** Week 2 structural extraction.
+- **Viva note:** We pin HEAD so every run (and every eval) uses the same snapshot — no future commits sneak in.
 
 ## Week 2 — Structural Extraction → First Graph in Neo4j
-- **What was built:** `devgraph/extraction/resolver.py` (`src/` and relative import resolver, third-party filter), `devgraph/extraction/structural.py` (Tree-sitter AST queries, class/function interval nesting, import & call extraction, derived `DEPENDS_ON`), `devgraph/graph/neo4j_store.py` (schema constraints, batched `UNWIND MERGE` writers for nodes and edges with provenance), `tests/test_structural.py` (3 synthetic fixture tests + Neo4j integration test), and updated `scripts/index_repo.py` supporting `--stage structural`.
-- **What broke & fixes:** (1) Neo4j unique constraint creation on host initially failed due to Docker volume directory permissions (`schema/index/range-1.0` owned by `neo4j` UID 7474), resolved by fixing volume permissions. (2) Tree-sitter C extension `node.text` and `node.start_point` produced memory alignment / pointer faults on deep expression trees under Python 3.13; resolved by pre-compiling Tree-sitter Queries (`QueryCursor`), slicing text directly from Python source byte offsets `content[node.start_byte:node.end_byte]`, and computing lines via newline counting.
-- **Numbers obtained:** Pilot repo `pallets/click` (91 Python files) extracted in 1.23s: 91 Files, 181 Classes, 1,897 Functions, 2,078 CONTAINS, 2,078 DEFINES, 165 IMPORTS, 436 CALLS, and 165 DEPENDS_ON edges. Resolved 333 of 333 internal candidate imports (**100.00% resolved import rate**, exceeding DoD threshold ≥ 80%). Neo4j graph verified with 2,170 nodes and 5,013 edges. All 8 tests in `pytest tests/` passed (100%).
-- **Next phase:** Week 3 — Evolution Miner (PyDriller commit walk, SQLite Evolution DB, noise filters, co-change decay queries, and issue link extraction).
-- **Notes & Viva defense:** `CALLS` edges are marked deterministic with a footnote because AST extraction of call sites is factual, while resolving dynamic Python symbol names across scopes is best-effort approximation.
+- **What was built:** Import resolver (src/ + relative), tree-sitter structural extractor (files/classes/funcs/imports/calls + DEPENDS_ON), Neo4j batch writer with provenance, structural tests, `--stage structural` on the CLI.
+- **What broke & fixes:** Neo4j volume dirs owned by UID 7474 blocked constraint creation — fixed permissions. On Python 3.13, `node.text` / `start_point` crashed on deep ASTs — we now slice `content[start_byte:end_byte]` and count newlines for line numbers, and use QueryCursor.
+- **Numbers obtained:** click (91 .py files) in ~1.23s → 91 Files, 181 Classes, 1897 Functions, 2078 CONTAINS, 2078 DEFINES, 165 IMPORTS, 436 CALLS, 165 DEPENDS_ON. 333/333 internal imports resolved (100%, DoD ≥ 80%). Neo4j: 2170 nodes, 5013 edges. All tests green.
+- **Next phase:** Week 3 evolution miner.
+
+## Week 3 — Evolution Miner & Temporal As-Of Queries
+- **What was built:** PyDriller miner → SQLite (skip merges), FIXES/DISCUSSES regex, Commit/Issue/MODIFIES edges, co-change with half-life decay + noise filters, CO_CHANGED_WITH export, evolution tests, `--stage evolution`.
+- **What broke & fixes:** Forgot DISCUSSES in ALLOWED_EDGE_TYPES at first. Renames need `new_path or old_path`. Guard for Δt ≤ 0 so bad timestamps can't leak.
+- **Numbers obtained:** click → 2172 non-merge commits, 5434 file mods (~20.7s); 379 issue links (138 FIXES, 241 DISCUSSES); 632 CO_CHANGED_WITH edges; graph grew to 4625 nodes / 7523 edges. 14/14 tests passed.
+- **Next phase:** Week 4 — Chroma, docs extraction, hybrid retrieval, baselines.
+- **Viva note:** Confidence is `co_w / seed_w` (P(candidate | seed)), not divided by all-repo commits. Filter is strict `ts < cutoff_ts`.

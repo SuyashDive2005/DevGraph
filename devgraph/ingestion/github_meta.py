@@ -1,10 +1,8 @@
 """
-GitHub metadata retrieval (issues and pull requests) for DevGraph.
+Fetch issues and PRs from the GitHub API and cache them as JSON.
 
-Why this module exists:
-Fetches issues and PRs via the GitHub REST API, paginating up to ~300 items each,
-extracting necessary metadata for traceability and semantic link extraction.
-Caches results to disk so subsequent runs avoid API calls and rate limits.
+We page through results (up to ~300 each). Cache on disk so we don't
+burn the rate limit every time we re-run the indexer.
 """
 
 from __future__ import annotations
@@ -25,16 +23,13 @@ logger = logging.getLogger(__name__)
 
 def parse_owner_repo(repo_identifier: str) -> Tuple[str, str]:
     """
-    Extracts (owner, repo) from a URL or shorthand string.
-    Examples:
-      'pallets/click' -> ('pallets', 'click')
-      'https://github.com/psf/requests.git' -> ('psf', 'requests')
+    Pull (owner, repo) out of a url or 'owner/repo' string.
+    e.g. pallets/click  or  https://github.com/psf/requests.git
     """
     clean = repo_identifier.strip().rstrip("/")
     if clean.endswith(".git"):
         clean = clean[:-4]
 
-    # Match https://github.com/owner/repo or git@github.com:owner/repo
     m = re.search(r"github\.com[/:]([\w-]+)/([\w.-]+)", clean)
     if m:
         return m.group(1), m.group(2)
@@ -47,21 +42,22 @@ def parse_owner_repo(repo_identifier: str) -> Tuple[str, str]:
 
 
 def _check_rate_limit(resp: requests.Response) -> None:
-    """Logs rate-limit information and checks if quota is exhausted."""
+    """Warn if we're about to hit the GitHub rate limit."""
     remaining = resp.headers.get("X-RateLimit-Remaining")
-    if remaining is not None:
-        try:
-            rem_val = int(remaining)
-            if rem_val <= 2:
-                reset_ts = int(resp.headers.get("X-RateLimit-Reset", 0))
-                wait_secs = max(0, reset_ts - int(time.time()))
-                logger.warning(
-                    "GitHub API rate limit nearly exhausted (%d remaining). Reset in %d seconds.",
-                    rem_val,
-                    wait_secs,
-                )
-        except ValueError:
-            pass
+    if remaining is None:
+        return
+    try:
+        rem_val = int(remaining)
+        if rem_val <= 2:
+            reset_ts = int(resp.headers.get("X-RateLimit-Reset", 0))
+            wait_secs = max(0, reset_ts - int(time.time()))
+            logger.warning(
+                "GitHub API rate limit nearly exhausted (%d remaining). Reset in %d seconds.",
+                rem_val,
+                wait_secs,
+            )
+    except ValueError:
+        pass
 
 
 def fetch_github_metadata(
@@ -73,18 +69,10 @@ def fetch_github_metadata(
     force_refresh: bool = False,
 ) -> Dict[str, Any]:
     """
-    Fetches up to max_issues and max_prs for a repository and caches the JSON on disk.
+    Download issues + PRs (capped) and write data/github/{repo}.json.
 
-    Args:
-        repo_identifier: 'owner/repo' or GitHub URL.
-        token: Optional GitHub personal access token (falls back to GITHUB_TOKEN from env).
-        max_issues: Maximum number of issues to fetch.
-        max_prs: Maximum number of pull requests to fetch.
-        output_dir: Target directory (defaults to data/github).
-        force_refresh: If True, bypass disk cache and re-fetch from API.
-
-    Returns:
-        Dictionary containing metadata, issues, and pull requests.
+    If the cache file already exists and force_refresh is False, just
+    load that instead of hitting the network again.
     """
     ensure_data_dirs()
     owner, repo_name = parse_owner_repo(repo_identifier)
@@ -108,15 +96,20 @@ def fetch_github_metadata(
 
     session = requests.Session()
     session.headers.update(headers)
-
-    # 1. Fetch Pull Requests
-    pull_requests: List[Dict[str, Any]] = []
-    page = 1
     per_page = 100
 
+    # --- pull requests ---
+    pull_requests: List[Dict[str, Any]] = []
+    page = 1
     while len(pull_requests) < max_prs:
         url = f"https://api.github.com/repos/{owner}/{repo_name}/pulls"
-        params = {"state": "all", "per_page": per_page, "page": page, "sort": "created", "direction": "desc"}
+        params = {
+            "state": "all",
+            "per_page": per_page,
+            "page": page,
+            "sort": "created",
+            "direction": "desc",
+        }
         resp = session.get(url, params=params, timeout=30)
         _check_rate_limit(resp)
 
@@ -151,13 +144,18 @@ def fetch_github_metadata(
             break
         page += 1
 
-    # 2. Fetch Issues (excluding items that are PRs)
+    # --- issues (API also returns PRs; skip those) ---
     issues: List[Dict[str, Any]] = []
     page = 1
-
     while len(issues) < max_issues:
         url = f"https://api.github.com/repos/{owner}/{repo_name}/issues"
-        params = {"state": "all", "per_page": per_page, "page": page, "sort": "created", "direction": "desc"}
+        params = {
+            "state": "all",
+            "per_page": per_page,
+            "page": page,
+            "sort": "created",
+            "direction": "desc",
+        }
         resp = session.get(url, params=params, timeout=30)
         _check_rate_limit(resp)
 
@@ -174,7 +172,7 @@ def fetch_github_metadata(
             break
 
         for item in data:
-            # GitHub issues endpoint includes pull requests; filter them out
+            # github mixes PRs into the issues endpoint
             if "pull_request" in item:
                 continue
             if len(issues) >= max_issues:

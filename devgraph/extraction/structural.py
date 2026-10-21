@@ -1,10 +1,9 @@
 """
-Structural code extraction using Tree-sitter for DevGraph.
+Parse Python files with Tree-sitter and build structural graph pieces.
 
-Why this module exists:
-Parses Python source files using Tree-sitter AST queries, extracting File, Class, and Function
-nodes, imports (file-to-file), function calls, definitions, and derived file dependencies.
-Enforces deterministic extraction and attaches full provenance to all produced edges.
+We pull out Files / Classes / Functions, plus IMPORTS, CALLS, DEFINES,
+CONTAINS, and a derived DEPENDS_ON (imports + cross-file calls).
+Everything is deterministic — no LLM here.
 """
 
 from __future__ import annotations
@@ -12,12 +11,12 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 import git
 import tree_sitter
 import tree_sitter_python
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
 from devgraph.extraction.resolver import ImportResolver
 from devgraph.models import Artifact, Edge, RepoHandle
@@ -26,12 +25,18 @@ logger = logging.getLogger(__name__)
 
 
 def node_text(node: tree_sitter.Node, content: bytes) -> str:
-    """Safely extracts text slice from the underlying content bytes."""
+    """
+    Read text from the source bytes using start/end byte offsets.
+
+    (Calling node.text directly was crashing on Python 3.13 for some
+    deep expression trees, so we slice the buffer ourselves.)
+    """
     return content[node.start_byte : node.end_byte].decode("utf-8", errors="replace")
 
 
 class ExtractionStats(BaseModel):
-    """Statistics gathered during structural AST extraction."""
+    """Counters we print after a structural run."""
+
     num_files: int = 0
     num_classes: int = 0
     num_functions: int = 0
@@ -48,7 +53,8 @@ class ExtractionStats(BaseModel):
 
 @dataclass
 class RawCall:
-    """A raw function call site within a specific function."""
+    """One call site we found inside a function (not yet resolved)."""
+
     caller_function_id: str
     caller_file: str
     callee_expr: str
@@ -58,7 +64,8 @@ class RawCall:
 
 @dataclass
 class DefInterval:
-    """Interval representing a Class or Function definition."""
+    """Byte range of a class or function so we can nest scopes."""
+
     start_byte: int
     end_byte: int
     kind: str  # "class" or "function"
@@ -73,7 +80,8 @@ class DefInterval:
 
 @dataclass
 class FileASTData:
-    """Intermediate AST structures extracted from a single source file."""
+    """Everything we extracted from one .py file before wiring the graph."""
+
     rel_path: str
     loc: int
     is_test: bool
@@ -82,12 +90,13 @@ class FileASTData:
     defines_edges: List[Edge] = field(default_factory=list)
     contains_edges: List[Edge] = field(default_factory=list)
     raw_calls: List[RawCall] = field(default_factory=list)
+    # local name -> (target file, original symbol or None)
     imported_symbols: Dict[str, Tuple[str, Optional[str]]] = field(default_factory=dict)
     imported_files: Set[str] = field(default_factory=set)
 
 
 def is_test_file(rel_path: str) -> bool:
-    """Checks whether a file path corresponds to a test artifact."""
+    """Rough heuristic: under tests/, or named test_*.py / *_test.py."""
     p = Path(rel_path)
     if any(part in ("tests", "test") for part in p.parts):
         return True
@@ -97,9 +106,7 @@ def is_test_file(rel_path: str) -> bool:
 
 
 class StructuralExtractor:
-    """
-    Extracts knowledge graph nodes and edges from a repository's Python source files.
-    """
+    """Run tree-sitter over the repo and emit Artifact + Edge lists."""
 
     def __init__(self, repo_handle: RepoHandle) -> None:
         self.repo_handle = repo_handle
@@ -107,7 +114,7 @@ class StructuralExtractor:
         self.repo_name = repo_handle.name
         self.head_sha = repo_handle.head_sha
 
-        # Get snapshot timestamp from Git
+        # stamp edges with the snapshot time from git
         self.commit_timestamp: int = 0
         try:
             repo = git.Repo(self.repo_dir)
@@ -119,7 +126,7 @@ class StructuralExtractor:
         self.language = tree_sitter.Language(tree_sitter_python.language())
         self.parser = tree_sitter.Parser(self.language)
 
-        # Pre-compile Tree-sitter AST queries
+        # compile queries once (reusing QueryCursor per file)
         self.q_defs = tree_sitter.Query(
             self.language,
             """
@@ -134,31 +141,27 @@ class StructuralExtractor:
         )
 
     def extract(self) -> Tuple[List[Artifact], List[Edge], ExtractionStats]:
-        """
-        Executes AST extraction across all discovered Python files in the repository.
-
-        Returns:
-            Tuple of (artifacts, edges, stats).
-        """
+        """Walk every python file and assemble the structural graph."""
         artifacts: List[Artifact] = []
         edges: List[Edge] = []
         stats = ExtractionStats()
 
-        # 1. Create Repository root node
+        # root node for the repo itself
         repo_node_id = f"{self.repo_name}:Repository:{self.repo_name}"
-        repo_artifact = Artifact(
-            id=repo_node_id,
-            repo=self.repo_name,
-            type="Repository",
-            name=self.repo_name,
-            path="",
-            created_at=self.commit_timestamp,
-            properties={
-                "url": self.repo_handle.url,
-                "snapshot_sha": self.head_sha,
-            },
+        artifacts.append(
+            Artifact(
+                id=repo_node_id,
+                repo=self.repo_name,
+                type="Repository",
+                name=self.repo_name,
+                path="",
+                created_at=self.commit_timestamp,
+                properties={
+                    "url": self.repo_handle.url,
+                    "snapshot_sha": self.head_sha,
+                },
+            )
         )
-        artifacts.append(repo_artifact)
 
         file_data_list: List[FileASTData] = []
         function_index: Set[str] = set()
@@ -166,43 +169,41 @@ class StructuralExtractor:
         sorted_files = sorted(list(self.resolver.valid_repo_files))
         stats.num_files = len(sorted_files)
 
-        # 2. Extract AST per file
         for rel_path in sorted_files:
             file_data = self._parse_file(rel_path)
             file_data_list.append(file_data)
 
-            # File node
             file_id = f"{self.repo_name}:File:{rel_path}"
-            file_artifact = Artifact(
-                id=file_id,
-                repo=self.repo_name,
-                type="File",
-                name=Path(rel_path).name,
-                path=rel_path,
-                created_at=self.commit_timestamp,
-                properties={
-                    "language": "python",
-                    "loc": file_data.loc,
-                    "is_test": file_data.is_test,
-                    "is_doc": False,
-                },
+            artifacts.append(
+                Artifact(
+                    id=file_id,
+                    repo=self.repo_name,
+                    type="File",
+                    name=Path(rel_path).name,
+                    path=rel_path,
+                    created_at=self.commit_timestamp,
+                    properties={
+                        "language": "python",
+                        "loc": file_data.loc,
+                        "is_test": file_data.is_test,
+                        "is_doc": False,
+                    },
+                )
             )
-            artifacts.append(file_artifact)
 
-            # Repo CONTAINS File edge
-            contains_edge = Edge(
-                src=repo_node_id,
-                dst=file_id,
-                type="CONTAINS",
-                confidence=1.0,
-                method="ast",
-                source_commit=self.head_sha,
-                timestamp=self.commit_timestamp,
-                is_deterministic=True,
+            edges.append(
+                Edge(
+                    src=repo_node_id,
+                    dst=file_id,
+                    type="CONTAINS",
+                    confidence=1.0,
+                    method="ast",
+                    source_commit=self.head_sha,
+                    timestamp=self.commit_timestamp,
+                    is_deterministic=True,
+                )
             )
-            edges.append(contains_edge)
 
-            # Class and function nodes
             artifacts.extend(file_data.classes)
             artifacts.extend(file_data.functions)
             edges.extend(file_data.defines_edges)
@@ -216,9 +217,8 @@ class StructuralExtractor:
             for fn in file_data.functions:
                 function_index.add(fn.id)
 
-        # 3. Create IMPORTS edges and track resolution stats
+        # IMPORTS (dedupe by src/dst pair)
         import_edges_map: Dict[Tuple[str, str], Edge] = {}
-
         for file_data in file_data_list:
             src_file_id = f"{self.repo_name}:File:{file_data.rel_path}"
             for target_file in file_data.imported_files:
@@ -241,40 +241,40 @@ class StructuralExtractor:
         edges.extend(import_edges_map.values())
         stats.num_imports = len(import_edges_map)
 
-        # 4. Resolve function CALLS and build CALLS edges
+        # CALLS + remember cross-file ones for DEPENDS_ON
         call_edges_map: Dict[Tuple[str, str], Edge] = {}
         calls_across_files: Set[Tuple[str, str]] = set()
 
         for file_data in file_data_list:
             for raw_call in file_data.raw_calls:
                 target_func_id = self._resolve_call(raw_call, file_data, function_index)
-                if target_func_id:
-                    key = (raw_call.caller_function_id, target_func_id)
-                    if key not in call_edges_map:
-                        call_edges_map[key] = Edge(
-                            src=raw_call.caller_function_id,
-                            dst=target_func_id,
-                            type="CALLS",
-                            confidence=1.0,
-                            method="ast",
-                            source_commit=self.head_sha,
-                            timestamp=self.commit_timestamp,
-                            is_deterministic=True,
-                        )
-                    # Track cross-file calls for DEPENDS_ON
-                    target_file = target_func_id.split(":")[2].split("::")[0]
-                    if target_file != file_data.rel_path:
-                        src_fid = f"{self.repo_name}:File:{file_data.rel_path}"
-                        dst_fid = f"{self.repo_name}:File:{target_file}"
-                        calls_across_files.add((src_fid, dst_fid))
+                if not target_func_id:
+                    continue
+                key = (raw_call.caller_function_id, target_func_id)
+                if key not in call_edges_map:
+                    call_edges_map[key] = Edge(
+                        src=raw_call.caller_function_id,
+                        dst=target_func_id,
+                        type="CALLS",
+                        confidence=1.0,
+                        method="ast",
+                        source_commit=self.head_sha,
+                        timestamp=self.commit_timestamp,
+                        is_deterministic=True,
+                    )
+                # id looks like repo:Function:path::qualname
+                target_file = target_func_id.split(":")[2].split("::")[0]
+                if target_file != file_data.rel_path:
+                    src_fid = f"{self.repo_name}:File:{file_data.rel_path}"
+                    dst_fid = f"{self.repo_name}:File:{target_file}"
+                    calls_across_files.add((src_fid, dst_fid))
 
         edges.extend(call_edges_map.values())
         stats.num_calls = len(call_edges_map)
 
-        # 5. Derive DEPENDS_ON edges (from IMPORTS + cross-file CALLS)
+        # DEPENDS_ON = IMPORTS union cross-file CALLS
         depends_on_map: Dict[Tuple[str, str], Edge] = {}
-        # From IMPORTS
-        for (src_fid, dst_fid) in import_edges_map.keys():
+        for src_fid, dst_fid in import_edges_map.keys():
             if src_fid != dst_fid:
                 depends_on_map[(src_fid, dst_fid)] = Edge(
                     src=src_fid,
@@ -286,8 +286,7 @@ class StructuralExtractor:
                     timestamp=self.commit_timestamp,
                     is_deterministic=True,
                 )
-        # From cross-file CALLS
-        for (src_fid, dst_fid) in calls_across_files:
+        for src_fid, dst_fid in calls_across_files:
             if src_fid != dst_fid and (src_fid, dst_fid) not in depends_on_map:
                 depends_on_map[(src_fid, dst_fid)] = Edge(
                     src=src_fid,
@@ -303,7 +302,7 @@ class StructuralExtractor:
         edges.extend(depends_on_map.values())
         stats.num_depends_on = len(depends_on_map)
 
-        # 6. Aggregate import resolution metrics
+        # import-resolution rate (DoD wants >= 80%)
         for fd in file_data_list:
             stats.total_raw_imports += getattr(fd, "_total_raw_imports", 0)
             stats.internal_candidate_imports += getattr(fd, "_internal_candidates", 0)
@@ -319,14 +318,16 @@ class StructuralExtractor:
         return artifacts, edges, stats
 
     def _parse_file(self, rel_path: str) -> FileASTData:
-        """Parses a single Python file into FileASTData."""
+        """Parse one file: imports, defs, and call sites."""
         abs_path = self.repo_dir / rel_path
         try:
             content_bytes = abs_path.read_bytes()
         except OSError:
             content_bytes = b""
 
-        loc = content_bytes.count(b"\n") + (1 if content_bytes and not content_bytes.endswith(b"\n") else 0)
+        loc = content_bytes.count(b"\n") + (
+            1 if content_bytes and not content_bytes.endswith(b"\n") else 0
+        )
         tree = self.parser.parse(content_bytes)
 
         file_data = FileASTData(
@@ -334,10 +335,9 @@ class StructuralExtractor:
             loc=loc,
             is_test=is_test_file(rel_path),
         )
-
         file_node_id = f"{self.repo_name}:File:{rel_path}"
 
-        # 1. Parse Imports via QueryCursor
+        # ---- imports ----
         qc_imp = tree_sitter.QueryCursor(self.q_imports)
         imp_captures = qc_imp.captures(tree.root_node)
 
@@ -345,7 +345,6 @@ class StructuralExtractor:
         internal_candidates = 0
         resolved_internal = 0
 
-        # import_statement: 'import x, y as z'
         for stmt in imp_captures.get("imp", []):
             for sub in stmt.children:
                 if sub.type == "dotted_name":
@@ -354,7 +353,9 @@ class StructuralExtractor:
                     is_cand = self.resolver.is_internal_candidate(mod_name, level=0)
                     if is_cand:
                         internal_candidates += 1
-                    target_file = self.resolver.resolve_import(rel_path, module_name=mod_name, level=0)
+                    target_file = self.resolver.resolve_import(
+                        rel_path, module_name=mod_name, level=0
+                    )
                     if target_file:
                         file_data.imported_files.add(target_file)
                         file_data.imported_symbols[mod_name] = (target_file, None)
@@ -370,14 +371,15 @@ class StructuralExtractor:
                         is_cand = self.resolver.is_internal_candidate(mod_name, level=0)
                         if is_cand:
                             internal_candidates += 1
-                        target_file = self.resolver.resolve_import(rel_path, module_name=mod_name, level=0)
+                        target_file = self.resolver.resolve_import(
+                            rel_path, module_name=mod_name, level=0
+                        )
                         if target_file:
                             file_data.imported_files.add(target_file)
                             file_data.imported_symbols[alias] = (target_file, None)
                             if is_cand:
                                 resolved_internal += 1
 
-        # import_from_statement: 'from ...x import y as z'
         for stmt in imp_captures.get("imp_from", []):
             mod_node = stmt.child_by_field_name("module_name")
             level = 0
@@ -392,13 +394,14 @@ class StructuralExtractor:
                 else:
                     mod_name = node_text(mod_node, content_bytes)
             else:
+                # older tree-sitter shapes sometimes put dots in import_prefix
                 for sub in stmt.children:
                     if sub.type == "import_prefix":
                         dots = node_text(sub, content_bytes)
                         level = len(dots)
                         break
 
-            symbols: List[Tuple[str, str]] = []  # (orig_sym, local_alias)
+            symbols: List[Tuple[str, str]] = []
             in_imports = False
             for sub in stmt.children:
                 if sub.type == "import":
@@ -413,10 +416,12 @@ class StructuralExtractor:
                     name_n = sub.child_by_field_name("name")
                     alias_n = sub.child_by_field_name("alias")
                     if name_n and alias_n:
-                        symbols.append((
-                            node_text(name_n, content_bytes),
-                            node_text(alias_n, content_bytes),
-                        ))
+                        symbols.append(
+                            (
+                                node_text(name_n, content_bytes),
+                                node_text(alias_n, content_bytes),
+                            )
+                        )
 
             is_cand = self.resolver.is_internal_candidate(mod_name, level=level)
 
@@ -425,7 +430,10 @@ class StructuralExtractor:
                 if is_cand:
                     internal_candidates += 1
                 target_file = self.resolver.resolve_import(
-                    rel_path, module_name=mod_name, level=level, imported_symbol=orig_sym
+                    rel_path,
+                    module_name=mod_name,
+                    level=level,
+                    imported_symbol=orig_sym,
                 )
                 if target_file:
                     file_data.imported_files.add(target_file)
@@ -433,11 +441,12 @@ class StructuralExtractor:
                     if is_cand:
                         resolved_internal += 1
 
+        # stash counters on the dataclass for the stats pass
         file_data._total_raw_imports = total_raw_imports  # type: ignore[attr-defined]
         file_data._internal_candidates = internal_candidates  # type: ignore[attr-defined]
         file_data._resolved_internal = resolved_internal  # type: ignore[attr-defined]
 
-        # 2. Extract Class and Function definitions via intervals
+        # ---- class / function defs (interval nesting) ----
         qc_defs = tree_sitter.QueryCursor(self.q_defs)
         def_captures = qc_defs.captures(tree.root_node)
 
@@ -447,10 +456,9 @@ class StructuralExtractor:
         for node in def_captures.get("fn", []):
             raw_def_nodes.append((node, "function"))
 
-        # Sort definitions by start_byte ascending, end_byte descending (outer before inner)
+        # outer defs first, then inners
         raw_def_nodes.sort(key=lambda item: (item[0].start_byte, -item[0].end_byte))
 
-        # Build definition intervals and qualnames using interval nesting stack
         intervals: List[DefInterval] = []
         scope_stack: List[DefInterval] = []
 
@@ -461,12 +469,13 @@ class StructuralExtractor:
             name = node_text(name_node, content_bytes)
             start_byte = node.start_byte
             end_byte = node.end_byte
+            # line numbers from byte offsets (avoids tree-sitter start_point issues)
             start_line = content_bytes[:start_byte].count(b"\n") + 1
             end_line = content_bytes[:end_byte].count(b"\n") + 1
 
-            # Pop scopes that do not enclose current definition
             while scope_stack and not (
-                scope_stack[-1].start_byte <= start_byte and end_byte <= scope_stack[-1].end_byte
+                scope_stack[-1].start_byte <= start_byte
+                and end_byte <= scope_stack[-1].end_byte
             ):
                 scope_stack.pop()
 
@@ -474,7 +483,7 @@ class StructuralExtractor:
             if parent:
                 qualname = f"{parent.qualname}.{name}"
                 parent_id = parent.node_id
-                is_method = (parent.kind == "class")
+                is_method = parent.kind == "class"
             else:
                 qualname = name
                 parent_id = file_node_id
@@ -482,41 +491,42 @@ class StructuralExtractor:
 
             if kind == "class":
                 node_id = f"{self.repo_name}:Class:{rel_path}::{qualname}"
-                class_artifact = Artifact(
-                    id=node_id,
-                    repo=self.repo_name,
-                    type="Class",
-                    name=qualname,
-                    path=rel_path,
-                    created_at=self.commit_timestamp,
-                    properties={
-                        "qualname": qualname,
-                        "file": rel_path,
-                        "start_line": start_line,
-                        "end_line": end_line,
-                    },
+                file_data.classes.append(
+                    Artifact(
+                        id=node_id,
+                        repo=self.repo_name,
+                        type="Class",
+                        name=qualname,
+                        path=rel_path,
+                        created_at=self.commit_timestamp,
+                        properties={
+                            "qualname": qualname,
+                            "file": rel_path,
+                            "start_line": start_line,
+                            "end_line": end_line,
+                        },
+                    )
                 )
-                file_data.classes.append(class_artifact)
             else:
                 node_id = f"{self.repo_name}:Function:{rel_path}::{qualname}"
-                fn_artifact = Artifact(
-                    id=node_id,
-                    repo=self.repo_name,
-                    type="Function",
-                    name=qualname,
-                    path=rel_path,
-                    created_at=self.commit_timestamp,
-                    properties={
-                        "qualname": qualname,
-                        "file": rel_path,
-                        "start_line": start_line,
-                        "end_line": end_line,
-                        "is_method": is_method,
-                    },
+                file_data.functions.append(
+                    Artifact(
+                        id=node_id,
+                        repo=self.repo_name,
+                        type="Function",
+                        name=qualname,
+                        path=rel_path,
+                        created_at=self.commit_timestamp,
+                        properties={
+                            "qualname": qualname,
+                            "file": rel_path,
+                            "start_line": start_line,
+                            "end_line": end_line,
+                            "is_method": is_method,
+                        },
+                    )
                 )
-                file_data.functions.append(fn_artifact)
 
-            # DEFINES edge
             file_data.defines_edges.append(
                 Edge(
                     src=parent_id,
@@ -529,8 +539,6 @@ class StructuralExtractor:
                     is_deterministic=True,
                 )
             )
-
-            # CONTAINS edge
             file_data.contains_edges.append(
                 Edge(
                     src=parent_id,
@@ -559,7 +567,7 @@ class StructuralExtractor:
             intervals.append(interval)
             scope_stack.append(interval)
 
-        # 3. Extract Calls and attribute them to the innermost enclosing Function
+        # ---- calls (attribute to innermost enclosing function) ----
         func_intervals = [it for it in intervals if it.kind == "function"]
 
         qc_calls = tree_sitter.QueryCursor(self.q_calls)
@@ -573,7 +581,6 @@ class StructuralExtractor:
             call_start = call_node.start_byte
             call_end = call_node.end_byte
 
-            # Find innermost function interval containing this call
             enclosing_func: Optional[DefInterval] = None
             min_len = float("inf")
             for fi in func_intervals:
@@ -584,7 +591,7 @@ class StructuralExtractor:
                         enclosing_func = fi
 
             if not enclosing_func:
-                # Top-level call outside any function definition
+                # module-level call — skip for now
                 continue
 
             callee_text = node_text(fn_node, content_bytes)
@@ -610,46 +617,44 @@ class StructuralExtractor:
         file_data: FileASTData,
         function_index: Set[str],
     ) -> Optional[str]:
-        """
-        Attempts to resolve a call site to a target Function node ID.
-        Returns the Function ID if resolved, else None.
-        """
+        """Try to map a call expression to a Function node id we already know."""
         expr = raw_call.callee_expr
 
-        # 1. Attribute call: obj.attr()
         if raw_call.callee_base and raw_call.callee_attr:
             base = raw_call.callee_base
             attr = raw_call.callee_attr
 
-            # 1a. self.method() or cls.method()
+            # self.foo() / cls.foo() → same class
             if base in ("self", "cls"):
-                # Caller ID format: repo:Function:path::Class.method
                 qual = raw_call.caller_function_id.split("::")[-1]
                 if "." in qual:
                     class_prefix = qual.rsplit(".", 1)[0]
-                    target_id = f"{self.repo_name}:Function:{raw_call.caller_file}::{class_prefix}.{attr}"
+                    target_id = (
+                        f"{self.repo_name}:Function:{raw_call.caller_file}"
+                        f"::{class_prefix}.{attr}"
+                    )
                     if target_id in function_index:
                         return target_id
 
-            # 1b. imported_mod.func() or imported_alias.func()
+            # imported_mod.func()
             if base in file_data.imported_symbols:
                 target_file, _ = file_data.imported_symbols[base]
                 target_id = f"{self.repo_name}:Function:{target_file}::{attr}"
                 if target_id in function_index:
                     return target_id
 
-            # 1c. ClassName.method() in the same file
-            same_file_id = f"{self.repo_name}:Function:{raw_call.caller_file}::{base}.{attr}"
+            # ClassName.method() in same file
+            same_file_id = (
+                f"{self.repo_name}:Function:{raw_call.caller_file}::{base}.{attr}"
+            )
             if same_file_id in function_index:
                 return same_file_id
 
-        # 2. Simple identifier call: func()
-        # 2a. Function in the same file
+        # plain func()
         same_file_fn = f"{self.repo_name}:Function:{raw_call.caller_file}::{expr}"
         if same_file_fn in function_index:
             return same_file_fn
 
-        # 2b. Imported symbol: from mod import func
         if expr in file_data.imported_symbols:
             target_file, target_sym = file_data.imported_symbols[expr]
             sym = target_sym if target_sym else expr

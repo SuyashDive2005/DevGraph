@@ -47,7 +47,42 @@ This will:
 - Pin and record the HEAD commit SHA
 - Fetch and cache GitHub issues and PRs to `data/github/click.json`
 
-### 4. Run Tests
+### 4. Extract Structural Graph (Week 2)
 ```bash
-pytest tests/test_ingestion.py -v
+python scripts/index_repo.py --url pallets/click --stage structural
 ```
+This will:
+- Parse Python code with Tree-sitter AST
+- Extract files, classes, functions, imports, and calls
+- Build the first dependency graph in Neo4j (165 IMPORTS, 436 CALLS, 165 DEPENDS_ON edges)
+
+### 5. Mine Evolution & Co-Changes (Week 3)
+```bash
+python scripts/index_repo.py --url pallets/click --stage evolution
+```
+This will:
+- Walk all Git commits (2,172 commits for Click)
+- Extract file modifications and issue links
+- Compute co-change confidence with exponential decay weighting
+- Generate 632 CO_CHANGED_WITH edges for temporal impact analysis
+
+### 6. Run Tests
+```bash
+# Week 1: Ingestion
+pytest tests/test_ingestion.py -v
+
+# Week 2: Structural Extraction
+pytest tests/test_structural.py -v
+
+# Week 3: Evolution Miner
+pytest tests/test_evolution.py -v
+
+# All tests
+pytest tests/ -v
+```
+
+### 7. Full Pipeline (One Command)
+```bash
+python scripts/index_repo.py --url pallets/click --stage all
+```
+Runs ingestion → structural → evolution in sequence.

@@ -1,3 +1,1 @@
-"""
-Ingestion module for DevGraph: repository cloning and GitHub metadata retrieval.
-"""
+# clone repos + pull issues/PRs from GitHub

@@ -1,10 +1,8 @@
 """
-Repository cloning and SHA pinning for DevGraph.
+Clone a git repo with full history and remember the HEAD SHA.
 
-Why this module exists:
-Implements deterministic ingestion of Git repositories with full commit history
-(no shallow clones) and records the current HEAD commit SHA. Pinning the commit SHA
-is essential for evaluation reproducibility and for preventing temporal leakage.
+We need the full history for co-change mining later, and pinning the SHA
+means evaluation always runs on the same snapshot (no temporal leakage).
 """
 
 from __future__ import annotations
@@ -19,23 +17,18 @@ from devgraph.models import RepoHandle
 
 
 def normalize_repo_url(url: str) -> str:
-    """
-    Normalizes a repository URL or GitHub shorthand 'owner/repo' into a full clone URL.
-    """
+    """Turn 'owner/repo' into a proper https clone URL if needed."""
     url = url.strip()
     if url.startswith("http://") or url.startswith("https://") or url.startswith("git@"):
         return url
-    # Matches GitHub shorthand e.g. 'pallets/click'
+    # github shorthand like pallets/click
     if re.match(r"^[\w-]+/[\w.-]+$", url):
         return f"https://github.com/{url}.git"
     return url
 
 
 def extract_repo_name(url: str) -> str:
-    """
-    Extracts the canonical repository short name from a Git URL or GitHub shorthand.
-    Example: 'https://github.com/pallets/click.git' -> 'click'
-    """
+    """Last path segment of the url, without .git."""
     clean_url = url.strip().rstrip("/")
     if clean_url.endswith(".git"):
         clean_url = clean_url[:-4]
@@ -49,15 +42,9 @@ def clone(
     target_sha: Optional[str] = None,
 ) -> RepoHandle:
     """
-    Clones a Git repository with full history (no depth limit) or opens it if already present.
+    Clone (or reopen) a repo. No shallow clones — we need all commits.
 
-    Args:
-        url: Remote repository URL or GitHub 'owner/repo' shorthand.
-        dest_dir: Optional custom destination path. Defaults to data/repos/{repo_name}.
-        target_sha: Optional commit SHA to checkout and pin to.
-
-    Returns:
-        RepoHandle with path, pinned HEAD SHA, repo name, and source URL.
+    If target_sha is set we checkout that commit before returning.
     """
     ensure_data_dirs()
     normalized_url = normalize_repo_url(url)
@@ -68,10 +55,10 @@ def clone(
     dest_dir = Path(dest_dir).resolve()
 
     if (dest_dir / ".git").exists():
+        # already on disk from a previous run
         repo = git.Repo(dest_dir)
     else:
         dest_dir.parent.mkdir(parents=True, exist_ok=True)
-        # Clone full history (no depth) for evolution mining
         repo = git.Repo.clone_from(normalized_url, dest_dir)
 
     if target_sha:
