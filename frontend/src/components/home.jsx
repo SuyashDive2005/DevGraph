@@ -246,7 +246,7 @@ export default function AppLayout({ children }) {
         <Navbar title={active} onMenu={() => setMobileOpen(true)} />
         <main className={`flex-1 p-3 sm:p-4 lg:pr-3 ${active === "Ask AI" ? "overflow-hidden" : "overflow-y-auto"}`}>
           {children ?? (
-            active === "Overview" ? <Overview /> :
+            active === "Overview" ? <Overview onOpenGraph={() => setActive("Dependency Graph")} /> :
             active === "Repositories" ? <RepositoriesPage /> :
             active === "Dependency Graph" ? <DependencyGraphPage /> :
             active === "Commits" ? <Commits/> :

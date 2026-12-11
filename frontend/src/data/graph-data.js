@@ -263,9 +263,33 @@ export const dependencyGraphMock = {
   impact,
 };
 
-/** Swap this in when the backend is ready – the page only needs the resolved object. */
+export async function fetchRepositories(signal) {
+  const res = await fetch("/api/repositories", { signal });
+  if (!res.ok) throw new Error(`Repository request failed (${res.status})`);
+  return res.json();
+}
+
 export async function fetchDependencyGraph(repoId, signal) {
-  const res = await fetch(`/api/repositories/${repoId}/graph`, { signal });
+  const res = await fetch(`/api/repositories/${encodeURIComponent(repoId)}/graph`, { signal });
   if (!res.ok) throw new Error(`Graph request failed (${res.status})`);
   return { source: "neo4j", ...(await res.json()) };
+}
+
+export async function submitRepository(url, signal) {
+  const res = await fetch("/api/repositories", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ url }),
+    signal,
+  });
+  const payload = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(payload.detail || `Repository request failed (${res.status})`);
+  return payload;
+}
+
+export async function fetchRepositoryJob(jobId, signal) {
+  const res = await fetch(`/api/repository-jobs/${encodeURIComponent(jobId)}`, { signal });
+  const payload = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(payload.detail || `Indexing status request failed (${res.status})`);
+  return payload;
 }

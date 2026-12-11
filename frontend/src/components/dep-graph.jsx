@@ -7,9 +7,9 @@ import "@xyflow/react/dist/style.css";
 import {
   Layers, FileCode2, Box, Braces, Search, ZoomIn, ZoomOut, Maximize2, RotateCcw, Zap, Link2,
   GitBranch, Code2, Clock, GitCommit, ExternalLink, Crosshair, Network, Sparkles, History,
-  ChevronRight, ChevronDown, Info, Database,
+  ChevronRight, ChevronDown, Info, Database, LoaderCircle, AlertCircle,
 } from "lucide-react";
-import { dependencyGraphMock } from "../data/graph-data";
+import { fetchDependencyGraph, fetchRepositories } from "../data/graph-data";
 
 /* ---------- Config & helpers ---------- */
 const CARD = "rounded-[28px] bg-white/75 backdrop-blur-xl shadow-[0_12px_40px_-16px_rgba(79,70,229,0.28)]";
@@ -464,7 +464,7 @@ function Legend() {
 }
 
 /* ---------- Page ---------- */
-function GraphInner({ data, onOpenRepository }) {
+function GraphInner({ data, onOpenRepository, repositories, selectedRepoId, onSelectRepository }) {
   const { fitView, zoomIn, zoomOut } = useReactFlow();
   const byId = useMemo(() => Object.fromEntries(data.nodes.map((n) => [n.id, n])), [data]);
   const structInn = useMemo(() => adjacency(data.edges.filter((e) => e.type !== "contains")).inn, [data]);
@@ -627,6 +627,11 @@ function GraphInner({ data, onOpenRepository }) {
           <span className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium ${data.source === "mock" ? "bg-amber-50 text-amber-700" : "bg-emerald-50 text-emerald-700"}`}>
             <Database size={13} />{data.source === "mock" ? "Sample data" : "Live from Neo4j"}
           </span>
+          <RepositoryPicker
+            repositories={repositories}
+            selectedRepoId={selectedRepoId}
+            onSelectRepository={onSelectRepository}
+          />
         </div>
         <p className="mt-1.5 flex items-center gap-1.5 text-sm text-slate-500"><Link2 size={14} />{data.repo.url}</p>
         <div className="mt-3 flex flex-wrap items-center gap-2">
@@ -721,10 +726,119 @@ function GraphInner({ data, onOpenRepository }) {
   );
 }
 
-export default function DependencyGraphPage({ data = dependencyGraphMock, onOpenRepository }) {
+function RepositoryPicker({ repositories, selectedRepoId, onSelectRepository }) {
+  if (repositories.length === 0) return null;
+  return (
+    <>
+      <label className="sr-only" htmlFor="dependency-repository">Repository</label>
+      <select
+        id="dependency-repository"
+        value={selectedRepoId}
+        onChange={(event) => onSelectRepository(event.target.value)}
+        className="max-w-64 rounded-full border border-white bg-white/85 px-3.5 py-2 text-sm text-slate-700 shadow-sm focus:outline-none focus:ring-2 focus:ring-indigo-300"
+      >
+        {repositories.map((repository) => (
+          <option key={repository.id} value={repository.id}>{repository.name}</option>
+        ))}
+      </select>
+    </>
+  );
+}
+
+function GraphState({ loading, error, empty, repositories, selectedRepoId, onSelectRepository, onRetry }) {
+  const message = error || (empty ? "No indexed repositories yet" : "Connecting to DevGraph API");
+  return (
+    <div className={`grid min-h-[50vh] place-items-center p-8 text-center ${CARD}`}>
+      <div>
+        {loading
+          ? <LoaderCircle className="mx-auto mb-3 animate-spin text-indigo-500" size={28} />
+          : <AlertCircle className="mx-auto mb-3 text-amber-600" size={28} />}
+        <p className="text-sm font-medium text-slate-700">{message}</p>
+        {error && <p className="mt-2 text-xs text-slate-500">Check that the backend API and Neo4j are running.</p>}
+        <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+          <RepositoryPicker
+            repositories={repositories}
+            selectedRepoId={selectedRepoId}
+            onSelectRepository={onSelectRepository}
+          />
+          {error && (
+            <button
+              type="button"
+              onClick={onRetry}
+              className="rounded-full bg-indigo-50 px-3.5 py-2 text-sm font-medium text-indigo-700 hover:bg-indigo-100"
+            >
+              Retry
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export default function DependencyGraphPage({ data, onOpenRepository }) {
+  const [repositories, setRepositories] = useState([]);
+  const [selectedRepoId, setSelectedRepoId] = useState(data?.repo?.id || "");
+  const [remoteData, setRemoteData] = useState(null);
+  const [loadingRepos, setLoadingRepos] = useState(!data);
+  const [error, setError] = useState("");
+  const [retryToken, setRetryToken] = useState(0);
+
+  useEffect(() => {
+    if (data) return undefined;
+    const controller = new AbortController();
+    fetchRepositories(controller.signal)
+      .then((items) => {
+        setRepositories(items);
+        setSelectedRepoId((current) => items.some((repository) => repository.id === current)
+          ? current
+          : (items[0]?.id || ""));
+      })
+      .catch((cause) => {
+        if (cause.name !== "AbortError") setError(cause.message || "Could not load repositories");
+      })
+      .finally(() => { if (!controller.signal.aborted) setLoadingRepos(false); });
+    return () => controller.abort();
+  }, [data, retryToken]);
+
+  useEffect(() => {
+    if (data || !selectedRepoId) return undefined;
+    const controller = new AbortController();
+    fetchDependencyGraph(selectedRepoId, controller.signal)
+      .then(setRemoteData)
+      .catch((cause) => {
+        if (cause.name !== "AbortError") setError(cause.message || "Could not load repository graph");
+      });
+    return () => controller.abort();
+  }, [data, retryToken, selectedRepoId]);
+
+  const graph = data || (remoteData?.repo?.id === selectedRepoId ? remoteData : null);
+  if (!graph) {
+    const empty = !loadingRepos && repositories.length === 0 && !error;
+    const loadingGraph = Boolean(selectedRepoId) && !error;
+    return (
+      <GraphState
+        loading={loadingRepos || loadingGraph}
+        error={error}
+        empty={empty}
+        repositories={repositories}
+        selectedRepoId={selectedRepoId}
+        onSelectRepository={(repoId) => { setError(""); setSelectedRepoId(repoId); }}
+        onRetry={() => { setError(""); setRetryToken((current) => current + 1); }}
+      />
+    );
+  }
+
   return (
     <ReactFlowProvider>
-      <GraphInner data={data} onOpenRepository={onOpenRepository} />
+      <GraphInner
+        key={graph.repo.id}
+        data={graph}
+        onOpenRepository={onOpenRepository}
+        repositories={data ? [] : repositories}
+        selectedRepoId={selectedRepoId}
+        onSelectRepository={(repoId) => { setError(""); setSelectedRepoId(repoId); }}
+      />
     </ReactFlowProvider>
   );
 }
